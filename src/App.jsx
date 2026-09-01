@@ -274,10 +274,12 @@ export default function App() {
       const freqMes = d.frequencia[freqKey] || {};
       const presencas = freqMes[alunoId] ? [...freqMes[alunoId]] : [];
       const atual = presencas[aulaIdx];
-      // Ciclo: vazio → ✓ presente → ✕ faltou → vazio
+      // Ciclo: vazio → ✓ presente → ✕ faltou → J justificada → vazio
       if (atual === true) {
         presencas[aulaIdx] = "falta";
       } else if (atual === "falta") {
+        presencas[aulaIdx] = "justificada";
+      } else if (atual === "justificada") {
         presencas[aulaIdx] = undefined;
       } else {
         presencas[aulaIdx] = true;
@@ -491,9 +493,12 @@ export default function App() {
         const presencas = freqMes[aluno.id] || [];
         const qtdPresente = presencas.filter(v => v === true).length;
         const qtdFalta = presencas.filter(v => v === "falta").length;
-        const pct = totalAulas > 0 ? Math.round((qtdPresente / totalAulas) * 100) : 0;
+        const qtdJustificada = presencas.filter(v => v === "justificada").length;
+        const base = Math.max(0, totalAulas - qtdJustificada);
+        const pct = base > 0 ? Math.round((qtdPresente / base) * 100) : 0;
         const emoji = pct >= 75 ? "✅" : pct >= 50 ? "⚠️" : "❌";
-        msg += `${emoji} *${aluno.nome}* — ${qtdPresente} presença${qtdPresente !== 1 ? "s" : ""} e ${qtdFalta} falta${qtdFalta !== 1 ? "s" : ""} (${pct}%)\n`;
+        const just = qtdJustificada > 0 ? ` e ${qtdJustificada} justificada${qtdJustificada !== 1 ? "s" : ""}` : "";
+        msg += `${emoji} *${aluno.nome}* — ${qtdPresente} presença${qtdPresente !== 1 ? "s" : ""}, ${qtdFalta} falta${qtdFalta !== 1 ? "s" : ""}${just} (${pct}%)\n`;
       });
 
       msg += `\n`;
@@ -823,24 +828,29 @@ export default function App() {
               const presencas = freqMes[aluno.id] || [];
               const presente = presencas.filter(v => v === true).length;
               const falta = presencas.filter(v => v === "falta").length;
-              const pct = totalAulas > 0 ? Math.round((presente / totalAulas) * 100) : 0;
-              return { totalAulas, presente, falta, pct };
+              const justificada = presencas.filter(v => v === "justificada").length;
+              // Aulas justificadas saem do cálculo: não contam como falta nem derrubam o %
+              const base = Math.max(0, totalAulas - justificada);
+              const pct = base > 0 ? Math.round((presente / base) * 100) : 0;
+              return { totalAulas, base, presente, falta, justificada, pct };
             }
-            let totalAulas = 0, presente = 0, falta = 0;
+            let totalAulas = 0, presente = 0, falta = 0, justificada = 0;
             mesesSemestre.forEach(m => {
               const key = getMesKey(freqAnoSel, m);
               const freqM = data.frequencia[key] || {};
               const presencas = freqM[aluno.id] || [];
               presente += presencas.filter(v => v === true).length;
               falta += presencas.filter(v => v === "falta").length;
+              justificada += presencas.filter(v => v === "justificada").length;
               totalAulas += getAulasPorMes(aluno.tipo, freqAnoSel, m, aluno.aulaDupla);
             });
-            const pct = totalAulas > 0 ? Math.round((presente / totalAulas) * 100) : 0;
-            return { totalAulas, presente, falta, pct };
+            const base = Math.max(0, totalAulas - justificada);
+            const pct = base > 0 ? Math.round((presente / base) * 100) : 0;
+            return { totalAulas, base, presente, falta, justificada, pct };
           }
 
           function renderAluno(aluno) {
-            const { totalAulas, presente: qtdPresente, falta: qtdFalta, pct } = getStatsAluno(aluno);
+            const { totalAulas, base, presente: qtdPresente, falta: qtdFalta, justificada: qtdJustificada, pct } = getStatsAluno(aluno);
             const presencas = freqMes[aluno.id] || [];
             const corPct = pct >= 75 ? COLORS.green : pct >= 50 ? COLORS.gold : COLORS.red;
 
@@ -869,8 +879,9 @@ export default function App() {
                   <div style={{ textAlign: "right", flexShrink: 0 }}>
                     <div style={{ fontSize: 16, fontWeight: 800, color: corPct }}>{pct}%</div>
                     <div style={{ fontSize: 10, color: COLORS.textDim }}>
-                      {qtdPresente}/{totalAulas} presentes
+                      {qtdPresente}/{base} presentes
                       {qtdFalta > 0 && <span style={{ color: COLORS.red }}> · {qtdFalta} falta{qtdFalta !== 1 ? "s" : ""}</span>}
+                      {qtdJustificada > 0 && <span style={{ color: COLORS.blue }}> · {qtdJustificada} justificada{qtdJustificada !== 1 ? "s" : ""}</span>}
                     </div>
                   </div>
                 </div>
@@ -879,23 +890,25 @@ export default function App() {
                   {Array.from({ length: totalAulas }).map((_, i) => {
                     const presente = presencas[i] === true;
                     const faltou = presencas[i] === "falta";
+                    const justificada = presencas[i] === "justificada";
+                    const cor = presente ? COLORS.green : faltou ? COLORS.red : justificada ? COLORS.blue : COLORS.border;
                     const itensPorLinha = Math.min(totalAulas, 5);
                     return (
                       <button
                         key={i}
                         onClick={() => togglePresenca(aluno.id, i, freqKey)}
-                        title={presente ? "Clique para marcar como falta" : faltou ? "Clique para limpar" : "Clique para marcar presença"}
+                        title={presente ? "Clique para marcar como falta" : faltou ? "Clique para marcar como falta justificada" : justificada ? "Clique para limpar" : "Clique para marcar presença"}
                         style={{
                           flex: `0 0 calc(${100 / itensPorLinha}% - 6px)`, height: 38, borderRadius: 8, cursor: "pointer",
-                          border: `2px solid ${presente ? COLORS.green : faltou ? COLORS.red : COLORS.border}`,
-                          background: presente ? COLORS.green + "33" : faltou ? COLORS.red + "22" : "transparent",
-                          color: presente ? COLORS.green : faltou ? COLORS.red : COLORS.textDim,
+                          border: `2px solid ${cor}`,
+                          background: presente ? COLORS.green + "33" : faltou ? COLORS.red + "22" : justificada ? COLORS.blue + "22" : "transparent",
+                          color: justificada || presente || faltou ? cor : COLORS.textDim,
                           fontSize: 16, fontWeight: 700,
                           transition: "all 0.15s",
                           display: "flex", alignItems: "center", justifyContent: "center",
                         }}
                       >
-                        {presente ? "✓" : faltou ? "✕" : <span style={{ fontSize: 11 }}>Aula {i + 1}</span>}
+                        {presente ? "✓" : faltou ? "✕" : justificada ? "J" : <span style={{ fontSize: 11 }}>Aula {i + 1}</span>}
                       </button>
                     );
                   })}
@@ -1014,7 +1027,7 @@ export default function App() {
                     const ativo = freqNivelSel === nivel;
                     const qtdNivel = alunosAtivos.filter(a => a.nivel === nivel);
                     const totalPresentes = qtdNivel.reduce((s, a) => s + getStatsAluno(a).presente, 0);
-                    const totalPossivel = qtdNivel.reduce((s, a) => s + getStatsAluno(a).totalAulas, 0);
+                    const totalPossivel = qtdNivel.reduce((s, a) => s + getStatsAluno(a).base, 0);
                     const pctNivel = totalPossivel > 0 ? Math.round((totalPresentes / totalPossivel) * 100) : 0;
                     return (
                       <button key={nivel} onClick={() => setFreqNivelSel(nivel)} style={{
@@ -1031,6 +1044,24 @@ export default function App() {
                       </button>
                     );
                   })}
+                </div>
+              )}
+
+              {freqModo === "mensal" && alunosFiltrados.length > 0 && (
+                <div style={{
+                  display: "flex", flexWrap: "wrap", gap: 14, alignItems: "center",
+                  fontSize: 11, color: COLORS.textDim, marginBottom: 14,
+                }}>
+                  {[["✓", COLORS.green, "presente"], ["✕", COLORS.red, "falta"], ["J", COLORS.blue, "falta justificada (não conta)"]].map(([sym, cor, label]) => (
+                    <span key={sym} style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      <span style={{
+                        width: 18, height: 18, borderRadius: 5, border: `2px solid ${cor}`,
+                        background: cor + "22", color: cor, fontSize: 11, fontWeight: 700,
+                        display: "flex", alignItems: "center", justifyContent: "center",
+                      }}>{sym}</span>
+                      {label}
+                    </span>
+                  ))}
                 </div>
               )}
 

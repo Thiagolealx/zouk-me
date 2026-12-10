@@ -190,6 +190,51 @@ function getAulasPorMes(tipo, ano, mes, aulaDupla) {
   return (tipo === "bolsista" || tipo === "meio") && aulaDupla ? aulasBase * 2 : aulasBase;
 }
 
+const MESES_CURTOS = ["Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"];
+
+function mesKeyAtual() {
+  const d = new Date();
+  return getMesKey(d.getFullYear(), d.getMonth());
+}
+
+function addMeses(key, n) {
+  const [a, m] = key.split("-").map(Number);
+  const d = new Date(a, m - 1 + n, 1);
+  return getMesKey(d.getFullYear(), d.getMonth());
+}
+
+function labelMes(key) {
+  if (!key) return "";
+  const [a, m] = key.split("-").map(Number);
+  return `${MESES_CURTOS[m - 1]}/${String(a).slice(2)}`;
+}
+
+function temRegistro(frequencia, key, alunoId) {
+  return (frequencia?.[key]?.[alunoId] || []).some(v => v != null);
+}
+
+// Situação do aluno num mês: "fora" (antes de entrar), "pausado", "inativo" ou "ativo"
+function statusNoMes(aluno, key) {
+  if (aluno.entrada && key < aluno.entrada) return "fora";
+  if ((aluno.pausas || []).includes(key)) return "pausado";
+  if (aluno.ativo === false && (!aluno.inativoDesde || key >= aluno.inativoDesde)) return "inativo";
+  return "ativo";
+}
+
+// Alunos antigos não têm mês de entrada: usa o mês do cadastro ou o 1º mês com frequência marcada
+function migrarAlunos(alunos, frequencia) {
+  return (alunos || []).map(a => {
+    if (a.entrada) return a;
+    let min = null;
+    const t = Number(a.id);
+    if (t > 1e12) { const d = new Date(t); min = getMesKey(d.getFullYear(), d.getMonth()); }
+    Object.keys(frequencia || {}).forEach(k => {
+      if (temRegistro(frequencia, k, a.id) && (!min || k < min)) min = k;
+    });
+    return { ...a, entrada: min || mesKeyAtual() };
+  });
+}
+
 function loadData() {
   try {
     const raw = localStorage.getItem("zoukme_v1");
@@ -198,6 +243,7 @@ function loadData() {
       return {
         frequencia: {},
         ...parsed,
+        alunos: migrarAlunos(parsed.alunos, parsed.frequencia),
         planoAula: {
           itens: PLANO_INICIAL, marcados: {}, notas: {},
           ...(parsed.planoAula || {}),
@@ -242,6 +288,9 @@ export default function App() {
   const [freqAnoSel, setFreqAnoSel] = useState(now.getFullYear());
   const [freqNivelSel, setFreqNivelSel] = useState("todos");
   const [freqModo, setFreqModo] = useState("mensal"); // "mensal" | "semestral"
+  const [promoverModo, setPromoverModo] = useState(false);
+  const [selecionados, setSelecionados] = useState([]);
+  const [nivelDestino, setNivelDestino] = useState("");
 
   useEffect(() => { saveData(data); }, [data]);
 
@@ -250,13 +299,18 @@ export default function App() {
 
   const alunosMes = useMemo(() => {
     return data.alunos
-      .filter(a => a.ativo !== false)
+      .filter(a => statusNoMes(a, mesKey) === "ativo" || pagMes[a.id] === true)
       .map(a => ({
         ...a,
         valor: getValor(a),
         pago: pagMes[a.id] === true,
       }));
-  }, [data.alunos, pagMes]);
+  }, [data.alunos, pagMes, mesKey]);
+
+  const pausadosMes = data.alunos.filter(a => statusNoMes(a, mesKey) === "pausado" && pagMes[a.id] !== true);
+  const niveisMensal = [...new Set(alunosMes.map(a => a.nivel))].sort((a, b) =>
+    String(a).localeCompare(String(b), undefined, { numeric: true })
+  );
 
   const totalEsperado = alunosMes.reduce((s, a) => s + a.valor, 0);
   const totalPago = alunosMes.filter(a => a.pago).reduce((s, a) => s + a.valor, 0);
@@ -296,7 +350,7 @@ export default function App() {
 
   function salvarAluno(aluno) {
     if (aluno.id) {
-      setData(d => ({ ...d, alunos: d.alunos.map(a => a.id === aluno.id ? aluno : a) }));
+      setData(d => ({ ...d, alunos: d.alunos.map(a => a.id === aluno.id ? { ...a, ...aluno } : a) }));
     } else {
       const novo = { ...aluno, id: Date.now().toString() };
       setData(d => ({ ...d, alunos: [...d.alunos, novo] }));
@@ -367,9 +421,35 @@ export default function App() {
   }
 
   function toggleAtivo(id) {
+    const atual = mesKeyAtual();
     setData(d => ({
       ...d,
-      alunos: d.alunos.map(a => a.id === id ? { ...a, ativo: a.ativo === false ? true : false } : a),
+      alunos: d.alunos.map(a => {
+        if (a.id !== id) return a;
+        if (a.ativo === false) {
+          // Ao reativar, os meses em que ficou inativo viram "pausas":
+          // não contam na frequência e o histórico anterior fica intacto.
+          const pausas = new Set(a.pausas || []);
+          if (a.inativoDesde) {
+            for (let k = a.inativoDesde; k < atual; k = addMeses(k, 1)) pausas.add(k);
+          }
+          const { inativoDesde: _, ...resto } = a;
+          return { ...resto, ativo: true, pausas: [...pausas].sort() };
+        }
+        return { ...a, ativo: false, inativoDesde: atual };
+      }),
+    }));
+  }
+
+  function promoverAlunos(ids, destino) {
+    const mes = mesKeyAtual();
+    setData(d => ({
+      ...d,
+      alunos: d.alunos.map(a =>
+        ids.includes(a.id) && a.nivel !== destino
+          ? { ...a, nivel: destino, historicoNivel: [...(a.historicoNivel || []), { mes, de: a.nivel, para: destino }] }
+          : a
+      ),
     }));
   }
 
@@ -402,7 +482,7 @@ export default function App() {
         );
         if (confirmar) {
           setData({
-            alunos: parsed.alunos,
+            alunos: migrarAlunos(parsed.alunos, parsed.frequencia),
             pagamentos: parsed.pagamentos || {},
             frequencia: parsed.frequencia || {},
             planoAula: {
@@ -471,7 +551,10 @@ export default function App() {
   function gerarResumoFrequencia() {
     const freqKey = getMesKey(freqAnoSel, freqMesSel);
     const freqMes = data.frequencia[freqKey] || {};
-    const ativos = data.alunos.filter(a => a.ativo !== false);
+    const ativos = data.alunos.filter(a => {
+      const s = statusNoMes(a, freqKey);
+      return s === "ativo" || s === "pausado" || temRegistro(data.frequencia, freqKey, a.id);
+    });
 
     const niveis = [...new Set(ativos.map(a => a.nivel))].sort((a, b) =>
       String(a).localeCompare(String(b), undefined, { numeric: true })
@@ -489,6 +572,10 @@ export default function App() {
       msg += `*Nível ${nivel}*\n`;
 
       alunosNivel.forEach(aluno => {
+        if (statusNoMes(aluno, freqKey) === "pausado") {
+          msg += `⏸️ *${aluno.nome}* — pausado neste mês\n`;
+          return;
+        }
         const totalAulas = getAulasPorMes(aluno.tipo, freqAnoSel, freqMesSel, aluno.aulaDupla);
         const presencas = freqMes[aluno.id] || [];
         const qtdPresente = presencas.filter(v => v === true).length;
@@ -617,7 +704,7 @@ export default function App() {
                 <div style={{ fontSize: 12, marginTop: 4 }}>Vá na aba Alunos para adicionar.</div>
               </div>
             ) : (
-              niveisList.map(nivel => {
+              niveisMensal.map(nivel => {
                 const grupo = alunosMes.filter(a => a.nivel === nivel);
                 // Pendentes primeiro, pagos no final
                 const pendentes = grupo.filter(a => !a.pago);
@@ -701,6 +788,18 @@ export default function App() {
                 );
               })
             )}
+
+            {pausadosMes.length > 0 && (
+              <div style={{
+                marginBottom: 20, padding: "10px 14px", borderRadius: 10,
+                background: COLORS.surface, border: `1px dashed ${COLORS.border}`,
+                fontSize: 12, color: COLORS.textMuted,
+              }}>
+                <span style={{ fontWeight: 700, color: COLORS.blue }}>⏸ Pausados neste mês ({pausadosMes.length}):</span>{" "}
+                {pausadosMes.map(a => a.nome).join(", ")}
+                <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: 3 }}>Não entram na cobrança deste mês.</div>
+              </div>
+            )}
           </div>
         )}
 
@@ -713,6 +812,25 @@ export default function App() {
           const qtdMeio = alunosNivel.filter(a => a.tipo === "meio").length;
           const qtdBolsista = alunosNivel.filter(a => a.tipo === "bolsista").length;
           const totalNivel = alunosNivel.reduce((s, a) => s + getValor(a), 0);
+
+          const sairPromover = () => { setPromoverModo(false); setSelecionados([]); };
+          const entrarPromover = () => {
+            const n = Number(nivelAtual);
+            setNivelDestino(Number.isFinite(n) && String(nivelAtual).trim() !== "" ? String(n + 1) : "");
+            setSelecionados(alunosNivel.map(a => a.id));
+            setPromoverModo(true);
+          };
+          const toggleSel = (id) => setSelecionados(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id]);
+          const destino = nivelDestino.trim();
+          const podeMover = selecionados.length > 0 && destino !== "" && destino !== nivelAtual;
+          const confirmarPromocao = () => {
+            if (!podeMover) return;
+            promoverAlunos(selecionados, destino);
+            const restantes = alunosAtivos.filter(a => !selecionados.includes(a.id)).map(a => a.nivel);
+            const novaLista = [...new Set([...restantes, destino])].sort((a, b) => Number(a) - Number(b));
+            setNivelIdx(Math.max(0, novaLista.indexOf(destino)));
+            sairPromover();
+          };
 
           return (
             <div>
@@ -727,7 +845,7 @@ export default function App() {
                   {/* Navegação de nível */}
                   <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 24 }}>
                     <button
-                      onClick={() => setNivelIdx(i => Math.max(0, i - 1))}
+                      onClick={() => { sairPromover(); setNivelIdx(Math.max(0, nivelIdxSafe - 1)); }}
                       disabled={nivelIdxSafe === 0}
                       style={{ ...btnNav, opacity: nivelIdxSafe === 0 ? 0.3 : 1 }}
                     >‹</button>
@@ -736,7 +854,7 @@ export default function App() {
                       <span style={{ color: COLORS.textMuted, fontWeight: 400, fontSize: 13 }}> ({nivelIdxSafe + 1}/{niveisList.length})</span>
                     </span>
                     <button
-                      onClick={() => setNivelIdx(i => Math.min(niveisList.length - 1, i + 1))}
+                      onClick={() => { sairPromover(); setNivelIdx(Math.min(niveisList.length - 1, nivelIdxSafe + 1)); }}
                       disabled={nivelIdxSafe === niveisList.length - 1}
                       style={{ ...btnNav, opacity: nivelIdxSafe === niveisList.length - 1 ? 0.3 : 1 }}
                     >›</button>
@@ -770,14 +888,81 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Passar de nível em grupo */}
+                  {!promoverModo ? (
+                    <button onClick={entrarPromover} style={{
+                      width: "100%", marginBottom: 16, padding: "10px 0", borderRadius: 10,
+                      background: COLORS.gold + "18", color: COLORS.gold, border: `1px solid ${COLORS.gold}55`,
+                      fontSize: 13, fontWeight: 700, cursor: "pointer",
+                    }}>
+                      ⬆ Passar alunos deste nível para outro nível
+                    </button>
+                  ) : (
+                    <div style={{
+                      marginBottom: 16, padding: "14px 16px", borderRadius: 12,
+                      background: COLORS.surface, border: `1px solid ${COLORS.gold}66`,
+                    }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: COLORS.gold, marginBottom: 10 }}>
+                        ⬆ Passar de nível — toque nos alunos para marcar/desmarcar
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 12, color: COLORS.textMuted }}>Nível {nivelAtual} →</span>
+                        <input
+                          list="niveis-existentes"
+                          value={nivelDestino}
+                          onChange={e => setNivelDestino(e.target.value)}
+                          placeholder="Novo nível"
+                          style={{ ...inp, marginBottom: 0, width: 110, padding: "7px 10px" }}
+                        />
+                        <datalist id="niveis-existentes">
+                          {niveisList.filter(n => n !== nivelAtual).map(n => <option key={n} value={n} />)}
+                        </datalist>
+                        <button
+                          onClick={() => setSelecionados(selecionados.length === alunosNivel.length ? [] : alunosNivel.map(a => a.id))}
+                          style={{ ...btnSec, padding: "7px 12px", fontSize: 12 }}
+                        >
+                          {selecionados.length === alunosNivel.length ? "Desmarcar todos" : "Marcar todos"}
+                        </button>
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button onClick={sairPromover} style={{ ...btnSec, flex: 1 }}>Cancelar</button>
+                        <button
+                          onClick={confirmarPromocao}
+                          disabled={!podeMover}
+                          style={{ ...btnPrimary, flex: 2, opacity: podeMover ? 1 : 0.5 }}
+                        >
+                          Mover {selecionados.length} aluno{selecionados.length !== 1 ? "s" : ""}{destino ? ` para o Nível ${destino}` : ""}
+                        </button>
+                      </div>
+                      <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: 8 }}>
+                        A frequência e os pagamentos já registrados continuam salvos.
+                      </div>
+                    </div>
+                  )}
+
                   {/* Lista de alunos do nível */}
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {alunosNivel.map(aluno => (
-                      <div key={aluno.id} style={{
-                        background: COLORS.surface, border: `1px solid ${COLORS.border}`,
+                    {alunosNivel.map(aluno => {
+                      const marcado = selecionados.includes(aluno.id);
+                      return (
+                      <div key={aluno.id}
+                        onClick={promoverModo ? () => toggleSel(aluno.id) : undefined}
+                        style={{
+                        background: promoverModo && marcado ? COLORS.gold + "11" : COLORS.surface,
+                        border: `1px solid ${promoverModo && marcado ? COLORS.gold + "66" : COLORS.border}`,
                         borderRadius: 10, padding: "12px 16px",
                         display: "flex", alignItems: "center", gap: 12,
+                        cursor: promoverModo ? "pointer" : "default",
                       }}>
+                        {promoverModo && (
+                          <div style={{
+                            width: 22, height: 22, borderRadius: 6, flexShrink: 0,
+                            border: `2px solid ${marcado ? COLORS.gold : COLORS.border}`,
+                            background: marcado ? COLORS.gold : "transparent",
+                            display: "flex", alignItems: "center", justifyContent: "center",
+                            color: "#0D0D0F", fontSize: 13, fontWeight: 800,
+                          }}>{marcado ? "✓" : ""}</div>
+                        )}
                         <div style={{
                           width: 36, height: 36, borderRadius: 8,
                           background: TIPO_LABELS[aluno.tipo].color + "22",
@@ -798,7 +983,8 @@ export default function App() {
                           {getValor(aluno) > 0 ? `R$ ${getValor(aluno).toFixed(2).replace(".",",")}` : "Gratuito"}
                         </div>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}
@@ -810,56 +996,81 @@ export default function App() {
         {tab === "frequencia" && (() => {
           const freqKey = getMesKey(freqAnoSel, freqMesSel);
           const freqMes = data.frequencia[freqKey] || {};
-          const niveisFreq = [...new Set(alunosAtivos.map(a => a.nivel))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
 
-          const alunosFiltrados = [...alunosAtivos]
+          // Semestre atual: 0 = Jan-Jun, 1 = Jul-Dez
+          const semestreAtual = freqMesSel < 6 ? 0 : 1;
+          const mesesSemestre = semestreAtual === 0 ? [0, 1, 2, 3, 4, 5] : [6, 7, 8, 9, 10, 11];
+          const keysPeriodo = freqModo === "mensal" ? [freqKey] : mesesSemestre.map(m => getMesKey(freqAnoSel, m));
+
+          // Quem aparece: ativo ou pausado no período, ou quem tem presença registrada (nunca some o histórico)
+          const alunosPeriodo = data.alunos.filter(a => keysPeriodo.some(k => {
+            const s = statusNoMes(a, k);
+            return s === "ativo" || s === "pausado" || temRegistro(data.frequencia, k, a.id);
+          }));
+
+          const niveisFreq = [...new Set(alunosPeriodo.map(a => a.nivel))].sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+
+          const alunosFiltrados = [...alunosPeriodo]
             .filter(a => freqNivelSel === "todos" || a.nivel === freqNivelSel)
             .sort((a, b) => a.nome.localeCompare(b.nome));
 
           const totalAulasMes = getAulasPorMes("aluno", freqAnoSel, freqMesSel);
 
-          // Semestre atual: 0 = Jan-Jun, 1 = Jul-Dez
-          const semestreAtual = freqMesSel < 6 ? 0 : 1;
-          const mesesSemestre = semestreAtual === 0 ? [0, 1, 2, 3, 4, 5] : [6, 7, 8, 9, 10, 11];
+          function statsMes(aluno, m) {
+            const key = getMesKey(freqAnoSel, m);
+            const status = statusNoMes(aluno, key);
+            const tem = temRegistro(data.frequencia, key, aluno.id);
+            // Mês conta se o aluno estava ativo, ou se tem registro e não está pausado
+            const conta = status === "ativo" || (status !== "pausado" && tem);
+            if (!conta) return { m, key, status, conta, totalAulas: 0, base: 0, presente: 0, falta: 0, justificada: 0, pct: null };
+            const totalAulas = getAulasPorMes(aluno.tipo, freqAnoSel, m, aluno.aulaDupla);
+            const presencas = (data.frequencia[key] || {})[aluno.id] || [];
+            const presente = presencas.filter(v => v === true).length;
+            const falta = presencas.filter(v => v === "falta").length;
+            const justificada = presencas.filter(v => v === "justificada").length;
+            // Aulas justificadas saem do cálculo: não contam como falta nem derrubam o %
+            const base = Math.max(0, totalAulas - justificada);
+            const pct = base > 0 ? Math.round((presente / base) * 100) : 0;
+            return { m, key, status, conta, totalAulas, base, presente, falta, justificada, pct };
+          }
 
           function getStatsAluno(aluno) {
             if (freqModo === "mensal") {
-              const totalAulas = getAulasPorMes(aluno.tipo, freqAnoSel, freqMesSel, aluno.aulaDupla);
-              const presencas = freqMes[aluno.id] || [];
-              const presente = presencas.filter(v => v === true).length;
-              const falta = presencas.filter(v => v === "falta").length;
-              const justificada = presencas.filter(v => v === "justificada").length;
-              // Aulas justificadas saem do cálculo: não contam como falta nem derrubam o %
-              const base = Math.max(0, totalAulas - justificada);
-              const pct = base > 0 ? Math.round((presente / base) * 100) : 0;
-              return { totalAulas, base, presente, falta, justificada, pct };
+              const s = statsMes(aluno, freqMesSel);
+              return { ...s, pct: s.pct ?? 0, meses: [s] };
             }
-            let totalAulas = 0, presente = 0, falta = 0, justificada = 0;
-            mesesSemestre.forEach(m => {
-              const key = getMesKey(freqAnoSel, m);
-              const freqM = data.frequencia[key] || {};
-              const presencas = freqM[aluno.id] || [];
-              presente += presencas.filter(v => v === true).length;
-              falta += presencas.filter(v => v === "falta").length;
-              justificada += presencas.filter(v => v === "justificada").length;
-              totalAulas += getAulasPorMes(aluno.tipo, freqAnoSel, m, aluno.aulaDupla);
-            });
-            const base = Math.max(0, totalAulas - justificada);
-            const pct = base > 0 ? Math.round((presente / base) * 100) : 0;
-            return { totalAulas, base, presente, falta, justificada, pct };
+            const meses = mesesSemestre.map(m => statsMes(aluno, m));
+            const soma = (campo) => meses.reduce((t, s) => t + s[campo], 0);
+            const base = soma("base");
+            const presente = soma("presente");
+            return {
+              meses,
+              totalAulas: soma("totalAulas"), base, presente,
+              falta: soma("falta"), justificada: soma("justificada"),
+              pct: base > 0 ? Math.round((presente / base) * 100) : 0,
+              conta: meses.some(s => s.conta),
+              mesesContados: meses.filter(s => s.conta).length,
+              mesesPausados: meses.filter(s => s.status === "pausado").length,
+              status: meses.some(s => s.conta) ? "ativo" : meses.some(s => s.status === "pausado") ? "pausado" : "fora",
+            };
           }
 
           function renderAluno(aluno) {
-            const { totalAulas, base, presente: qtdPresente, falta: qtdFalta, justificada: qtdJustificada, pct } = getStatsAluno(aluno);
+            const stats = getStatsAluno(aluno);
+            const { totalAulas, base, presente: qtdPresente, falta: qtdFalta, justificada: qtdJustificada, pct } = stats;
             const presencas = freqMes[aluno.id] || [];
             const corPct = pct >= 75 ? COLORS.green : pct >= 50 ? COLORS.gold : COLORS.red;
+            const pausadoMes = freqModo === "mensal" && !stats.conta && stats.status === "pausado";
+            const semNada = !stats.conta;
+            const entrouNoSemestre = freqModo === "semestral" && aluno.entrada && keysPeriodo.includes(aluno.entrada) && aluno.entrada !== keysPeriodo[0];
 
             return (
               <div key={aluno.id} style={{
-                background: COLORS.surface, border: `1px solid ${COLORS.border}`,
+                background: COLORS.surface,
+                border: `1px ${semNada ? "dashed" : "solid"} ${semNada ? COLORS.blue + "55" : COLORS.border}`,
                 borderRadius: 12, padding: "14px 16px",
               }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: semNada && freqModo === "mensal" ? 0 : 12, opacity: semNada ? 0.7 : 1 }}>
                   <div style={{
                     width: 32, height: 32, borderRadius: 8,
                     background: TIPO_LABELS[aluno.tipo].color + "22",
@@ -874,18 +1085,57 @@ export default function App() {
                     <div style={{ fontSize: 11, color: TIPO_LABELS[aluno.tipo].color, marginTop: 1 }}>
                       {TIPO_LABELS[aluno.tipo].label}
                       {freqNivelSel === "todos" && <> · Nível {aluno.nivel}</>}
+                      {entrouNoSemestre && <span style={{ color: COLORS.gold }}> · entrou em {labelMes(aluno.entrada)}</span>}
+                      {freqModo === "semestral" && stats.mesesPausados > 0 && (
+                        <span style={{ color: COLORS.blue }}> · ⏸ {stats.mesesPausados} {stats.mesesPausados === 1 ? "mês pausado" : "meses pausados"}</span>
+                      )}
+                      {aluno.ativo === false && <span style={{ color: COLORS.red }}> · inativo</span>}
                     </div>
                   </div>
-                  <div style={{ textAlign: "right", flexShrink: 0 }}>
-                    <div style={{ fontSize: 16, fontWeight: 800, color: corPct }}>{pct}%</div>
-                    <div style={{ fontSize: 10, color: COLORS.textDim }}>
-                      {qtdPresente}/{base} presentes
-                      {qtdFalta > 0 && <span style={{ color: COLORS.red }}> · {qtdFalta} falta{qtdFalta !== 1 ? "s" : ""}</span>}
-                      {qtdJustificada > 0 && <span style={{ color: COLORS.blue }}> · {qtdJustificada} justificada{qtdJustificada !== 1 ? "s" : ""}</span>}
+                  {pausadoMes ? (
+                    <div style={{
+                      flexShrink: 0, fontSize: 12, fontWeight: 700, color: COLORS.blue,
+                      background: COLORS.blue + "18", border: `1px solid ${COLORS.blue}44`,
+                      borderRadius: 7, padding: "4px 10px",
+                    }}>⏸ Pausado</div>
+                  ) : !semNada && (
+                    <div style={{ textAlign: "right", flexShrink: 0 }}>
+                      <div style={{ fontSize: 16, fontWeight: 800, color: corPct }}>{pct}%</div>
+                      <div style={{ fontSize: 10, color: COLORS.textDim }}>
+                        {qtdPresente}/{base} presentes
+                        {qtdFalta > 0 && <span style={{ color: COLORS.red }}> · {qtdFalta} falta{qtdFalta !== 1 ? "s" : ""}</span>}
+                        {qtdJustificada > 0 && <span style={{ color: COLORS.blue }}> · {qtdJustificada} justificada{qtdJustificada !== 1 ? "s" : ""}</span>}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
-                {freqModo === "mensal" && (
+                {pausadoMes && (
+                  <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: 8 }}>
+                    Este mês não conta na frequência. Os outros meses continuam salvos.
+                  </div>
+                )}
+                {freqModo === "semestral" && (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 4 }}>
+                    {stats.meses.map(s => {
+                      const pausado = s.status === "pausado";
+                      const cor = pausado ? COLORS.blue : !s.conta ? COLORS.textDim
+                        : s.pct >= 75 ? COLORS.green : s.pct >= 50 ? COLORS.gold : COLORS.red;
+                      return (
+                        <div key={s.key} title={pausado ? "Pausado" : !s.conta ? "Não estava na turma" : `${s.presente}/${s.base} presentes`} style={{
+                          textAlign: "center", borderRadius: 6, padding: "4px 0",
+                          border: `1px ${s.conta ? "solid" : "dashed"} ${s.conta || pausado ? cor + "66" : COLORS.border}`,
+                          background: s.conta ? cor + "14" : "transparent",
+                        }}>
+                          <div style={{ fontSize: 9, color: COLORS.textDim, textTransform: "uppercase" }}>{MESES_CURTOS[s.m]}</div>
+                          <div style={{ fontSize: 11, fontWeight: 700, color: cor }}>
+                            {pausado ? "⏸" : !s.conta ? "—" : `${s.pct}%`}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {freqModo === "mensal" && !semNada && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {Array.from({ length: totalAulas }).map((_, i) => {
                     const presente = presencas[i] === true;
@@ -989,6 +1239,11 @@ export default function App() {
                   </>
                 )}
               </div>
+              {freqModo === "semestral" && (
+                <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: -8, marginBottom: 16 }}>
+                  O % de cada aluno conta só a partir do mês em que entrou até o fim do semestre. Meses pausados (⏸) ficam fora da conta.
+                </div>
+              )}
 
               {/* Botão relatório de frequência WhatsApp */}
               <button
@@ -1025,7 +1280,7 @@ export default function App() {
                     const cor = NIVEL_CORES[`Zouk-${nivel}`] || COLORS.textMuted;
                     const emoji = NIVEL_EMOJI[`Zouk-${nivel}`] || "⚪";
                     const ativo = freqNivelSel === nivel;
-                    const qtdNivel = alunosAtivos.filter(a => a.nivel === nivel);
+                    const qtdNivel = alunosPeriodo.filter(a => a.nivel === nivel);
                     const totalPresentes = qtdNivel.reduce((s, a) => s + getStatsAluno(a).presente, 0);
                     const totalPossivel = qtdNivel.reduce((s, a) => s + getStatsAluno(a).base, 0);
                     const pctNivel = totalPossivel > 0 ? Math.round((totalPresentes / totalPossivel) * 100) : 0;
@@ -1567,6 +1822,18 @@ export default function App() {
                         )}
                         {aluno.whatsapp ? ` · ${aluno.whatsapp}` : ""}
                       </div>
+                      {(() => {
+                        const atual = mesKeyAtual();
+                        const proximas = (aluno.pausas || []).filter(p => p >= atual);
+                        return (
+                          <div style={{ fontSize: 10, color: COLORS.textDim, marginTop: 2 }}>
+                            Entrou em {labelMes(aluno.entrada)}
+                            {proximas.length > 0 && (
+                              <span style={{ color: COLORS.blue }}> · ⏸ {proximas.includes(atual) ? "pausado agora" : "pausa"}: {proximas.map(labelMes).join(", ")}</span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                     <button onClick={() => { setEditAluno(aluno); setModalOpen(true); }} style={btnIcon} title="Editar">✏️</button>
                     <button onClick={() => setConfirmDelete(aluno)} style={btnIcon} title="Excluir">🗑️</button>
@@ -1608,8 +1875,13 @@ export default function App() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontWeight: 600, fontSize: 14, color: COLORS.textMuted }}>{aluno.nome}</div>
                       <div style={{ fontSize: 11, color: COLORS.textDim, marginTop: 1 }}>
-                        {TIPO_LABELS[aluno.tipo].label} · Nível {aluno.nivel} · <span style={{ color: COLORS.red }}>Inativo</span>
+                        {TIPO_LABELS[aluno.tipo].label} · Nível {aluno.nivel} · <span style={{ color: COLORS.red }}>Inativo{aluno.inativoDesde ? ` desde ${labelMes(aluno.inativoDesde)}` : ""}</span>
                       </div>
+                      {aluno.inativoDesde && (
+                        <div style={{ fontSize: 10, color: COLORS.textDim, marginTop: 2 }}>
+                          Ao reativar, os meses parados viram "pausa" e o histórico de frequência fica salvo.
+                        </div>
+                      )}
                     </div>
                     <button
                       onClick={() => toggleAtivo(aluno.id)}
@@ -1688,10 +1960,17 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
     desconto: aluno?.desconto ?? 0,
     whatsapp: aluno?.whatsapp || "",
     aulaDupla: aluno?.aulaDupla ?? false,
+    entrada: aluno?.entrada || mesKeyAtual(),
+    pausas: aluno?.pausas || [],
     id: aluno?.id || null,
   });
+  const [anoPausa, setAnoPausa] = useState(new Date().getFullYear());
 
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }));
+  const togglePausa = (key) => setForm(f => ({
+    ...f,
+    pausas: f.pausas.includes(key) ? f.pausas.filter(p => p !== key) : [...f.pausas, key].sort(),
+  }));
 
   function submit() {
     if (!form.nome.trim()) return;
@@ -1777,6 +2056,44 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
 
         <label style={lbl}>WhatsApp (opcional)</label>
         <input style={inp} value={form.whatsapp} onChange={e => set("whatsapp", e.target.value)} placeholder="Ex: 83912345678" />
+
+        <label style={lbl}>Mês de entrada</label>
+        <input
+          style={inp}
+          type="month"
+          value={form.entrada}
+          onChange={e => e.target.value && set("entrada", e.target.value)}
+        />
+
+        <label style={lbl}>Meses pausados (não cobra e não conta na frequência)</label>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+          <button type="button" onClick={() => setAnoPausa(a => a - 1)} style={{ ...btnNav, width: 28, height: 28, fontSize: 16 }}>‹</button>
+          <span style={{ fontSize: 13, fontWeight: 700, minWidth: 44, textAlign: "center" }}>{anoPausa}</span>
+          <button type="button" onClick={() => setAnoPausa(a => a + 1)} style={{ ...btnNav, width: 28, height: 28, fontSize: 16 }}>›</button>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 4, marginBottom: 6 }}>
+          {MESES_CURTOS.map((nome, m) => {
+            const key = getMesKey(anoPausa, m);
+            const antes = form.entrada && key < form.entrada;
+            const on = form.pausas.includes(key);
+            return (
+              <button key={key} type="button" disabled={antes} onClick={() => togglePausa(key)} style={{
+                padding: "6px 0", borderRadius: 6, fontSize: 11, fontWeight: 700,
+                cursor: antes ? "default" : "pointer", opacity: antes ? 0.3 : 1,
+                border: `1.5px solid ${on ? COLORS.blue : COLORS.border}`,
+                background: on ? COLORS.blue + "22" : "transparent",
+                color: on ? COLORS.blue : COLORS.textMuted,
+              }}>
+                {on ? "⏸ " : ""}{nome}
+              </button>
+            );
+          })}
+        </div>
+        <div style={{ fontSize: 11, color: COLORS.textDim, marginBottom: 14 }}>
+          {form.pausas.length > 0
+            ? `Pausado em: ${form.pausas.map(labelMes).join(", ")}`
+            : "Nenhum mês pausado."}
+        </div>
 
         {aluno && (
           <button

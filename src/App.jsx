@@ -179,14 +179,20 @@ function getValor(aluno) {
   return Math.max(0, bruto - desconto);
 }
 
-function getAulasPorMes(tipo, ano, mes, aulaDupla) {
-  // Conta quantas quintas-feiras existem no mês (dia de aula)
+// Quantidade automática de aulas no mês: nº de quintas-feiras (4 ou 5)
+function getAulasAuto(ano, mes) {
   const diasNoMes = new Date(ano, mes + 1, 0).getDate();
   const primeiroDia = new Date(ano, mes, 1).getDay(); // 0=Dom, 4=Qui...
   const offset = (4 - primeiroDia + 7) % 7; // dias até a 1ª quinta
   const primeiraQuinta = offset + 1;
   const totalQuintas = Math.floor((diasNoMes - primeiraQuinta) / 7) + 1;
-  const aulasBase = totalQuintas >= 5 ? 5 : 4;
+  return totalQuintas >= 5 ? 5 : 4;
+}
+
+// aulasConfig: { "2026-12": 3, ... } — definido na aba Config; sobrescreve o automático
+function getAulasPorMes(tipo, ano, mes, aulaDupla, aulasConfig) {
+  const override = aulasConfig?.[getMesKey(ano, mes)];
+  const aulasBase = Number.isInteger(override) ? override : getAulasAuto(ano, mes);
   return (tipo === "bolsista" || tipo === "meio") && aulaDupla ? aulasBase * 2 : aulasBase;
 }
 
@@ -251,7 +257,7 @@ function loadData() {
       };
     }
   } catch {}
-  return { alunos: [], pagamentos: {}, frequencia: {}, planoAula: { itens: PLANO_INICIAL, marcados: {}, notas: {} } };
+  return { alunos: [], pagamentos: {}, frequencia: {}, config: { aulasPorMes: {} }, planoAula: { itens: PLANO_INICIAL, marcados: {}, notas: {} } };
 }
 
 function saveData(data) {
@@ -275,6 +281,7 @@ export default function App() {
   const [busca, setBusca] = useState("");
   const [buscaFoco, setBuscaFoco] = useState(false);
   const [buscaInativos, setBuscaInativos] = useState("");
+  const [configAno, setConfigAno] = useState(new Date().getFullYear());
   const [planoModalOpen, setPlanoModalOpen] = useState(false);
   const [editPlanoItem, setEditPlanoItem] = useState(null);
   const [planoSubTab, setPlanoSubTab] = useState("geral");
@@ -294,6 +301,17 @@ export default function App() {
   const [nivelDestino, setNivelDestino] = useState("");
 
   useEffect(() => { saveData(data); }, [data]);
+
+  const aulasConfig = data.config?.aulasPorMes || {};
+  const aulasMes = (tipo, ano, mes, dupla) => getAulasPorMes(tipo, ano, mes, dupla, aulasConfig);
+
+  function setAulasConfig(key, valor) {
+    setData(d => {
+      const atual = { ...(d.config?.aulasPorMes || {}) };
+      if (valor == null) delete atual[key]; else atual[key] = valor;
+      return { ...d, config: { ...(d.config || {}), aulasPorMes: atual } };
+    });
+  }
 
   const mesKey = getMesKey(anoSel, mesSel);
   const pagMes = data.pagamentos[mesKey] || {};
@@ -577,8 +595,8 @@ export default function App() {
           msg += `⏸️ *${aluno.nome}* — pausado neste mês\n`;
           return;
         }
-        const totalAulas = getAulasPorMes(aluno.tipo, freqAnoSel, freqMesSel, aluno.aulaDupla);
-        const presencas = freqMes[aluno.id] || [];
+        const totalAulas = aulasMes(aluno.tipo, freqAnoSel, freqMesSel, aluno.aulaDupla);
+        const presencas = (freqMes[aluno.id] || []).slice(0, totalAulas);
         const qtdPresente = presencas.filter(v => v === true).length;
         const qtdFalta = presencas.filter(v => v === "falta").length;
         const qtdJustificada = presencas.filter(v => v === "justificada").length;
@@ -617,7 +635,7 @@ export default function App() {
           </div>
           <p style={{ fontSize: 12, color: COLORS.textDim, margin: "0 0 16px", letterSpacing: 1, textTransform: "uppercase" }}>Controle de Mensalidades</p>
           <div style={{ display: "flex", gap: 0, overflowX: "auto", WebkitOverflowScrolling: "touch", scrollbarWidth: "none", msOverflowStyle: "none" }}>
-            {[["mensal","Mensal"],["niveis","Níveis"],["frequencia","Frequência"],["plano","Plano"],["alunos","Alunos"],["inativos","Inativos"]].map(([t, label]) => (
+            {[["mensal","Mensal"],["niveis","Níveis"],["frequencia","Frequência"],["plano","Plano"],["alunos","Alunos"],["inativos","Inativos"],["config","⚙️ Config"]].map(([t, label]) => (
               <button key={t} onClick={() => setTab(t)} style={{
                 background: "none", border: "none", cursor: "pointer",
                 padding: "8px 16px", fontSize: 13, fontWeight: 600,
@@ -1019,7 +1037,7 @@ export default function App() {
             .filter(a => freqNivelSel === "todos" || a.nivel === freqNivelSel)
             .sort((a, b) => a.nome.localeCompare(b.nome));
 
-          const totalAulasMes = getAulasPorMes("aluno", freqAnoSel, freqMesSel);
+          const totalAulasMes = aulasMes("aluno", freqAnoSel, freqMesSel);
 
           function statsMes(aluno, m) {
             const key = getMesKey(freqAnoSel, m);
@@ -1028,8 +1046,8 @@ export default function App() {
             // Mês conta se o aluno estava ativo, ou se tem registro e não está pausado
             const conta = status === "ativo" || (status !== "pausado" && tem);
             if (!conta) return { m, key, status, conta, totalAulas: 0, base: 0, presente: 0, falta: 0, justificada: 0, pct: null };
-            const totalAulas = getAulasPorMes(aluno.tipo, freqAnoSel, m, aluno.aulaDupla);
-            const presencas = (data.frequencia[key] || {})[aluno.id] || [];
+            const totalAulas = aulasMes(aluno.tipo, freqAnoSel, m, aluno.aulaDupla);
+            const presencas = ((data.frequencia[key] || {})[aluno.id] || []).slice(0, totalAulas);
             const presente = presencas.filter(v => v === true).length;
             const falta = presencas.filter(v => v === "falta").length;
             const justificada = presencas.filter(v => v === "justificada").length;
@@ -1173,7 +1191,7 @@ export default function App() {
             );
           }
 
-          const totalAulasSemestre = mesesSemestre.reduce((s, m) => s + getAulasPorMes("aluno", freqAnoSel, m), 0);
+          const totalAulasSemestre = mesesSemestre.reduce((s, m) => s + aulasMes("aluno", freqAnoSel, m), 0);
 
           return (
             <div>
@@ -1932,6 +1950,58 @@ export default function App() {
             )}
           </div>
         )}
+
+        {/* TAB CONFIG */}
+        {tab === "config" && (
+          <div>
+            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 4 }}>Aulas por mês</div>
+            <div style={{ fontSize: 12, color: COLORS.textDim, marginBottom: 16 }}>
+              Por padrão, o app conta as quintas-feiras do mês (4 ou 5 aulas). Ajuste aqui quando um mês tiver
+              mais ou menos aulas (feriado, recesso, aula extra). Isso muda a frequência e o % dos alunos.
+              Alunos com aula duplicada continuam com o dobro.
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+              <button onClick={() => setConfigAno(a => a - 1)} style={btnNav} aria-label="Ano anterior">‹</button>
+              <span style={{ fontSize: 15, fontWeight: 700, minWidth: 50, textAlign: "center" }}>{configAno}</span>
+              <button onClick={() => setConfigAno(a => a + 1)} style={btnNav} aria-label="Próximo ano">›</button>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 8 }}>
+              {MESES_CURTOS.map((nome, m) => {
+                const key = getMesKey(configAno, m);
+                const auto = getAulasAuto(configAno, m);
+                const custom = Number.isInteger(aulasConfig[key]);
+                const valor = custom ? aulasConfig[key] : auto;
+                const mudar = (v) => setAulasConfig(key, v === auto ? null : v);
+                return (
+                  <div key={key} data-testid={`config-mes-${key}`} style={{
+                    background: COLORS.surface, borderRadius: 10, padding: "10px 12px",
+                    border: `1px solid ${custom ? COLORS.gold + "88" : COLORS.border}`,
+                  }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                      <span style={{ fontWeight: 700, fontSize: 13 }}>{nome}</span>
+                      {custom ? (
+                        <button onClick={() => setAulasConfig(key, null)} title={`Voltar ao automático (${auto})`} style={{
+                          background: "none", border: "none", color: COLORS.gold, fontSize: 11, cursor: "pointer", padding: 0,
+                        }}>↺ auto ({auto})</button>
+                      ) : (
+                        <span style={{ fontSize: 11, color: COLORS.textDim }}>automático</span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                      <button onClick={() => mudar(Math.max(0, valor - 1))} disabled={valor <= 0}
+                        style={{ ...btnNav, width: 32, height: 32, opacity: valor <= 0 ? 0.3 : 1 }} aria-label={`Menos aulas em ${nome}`}>−</button>
+                      <span data-testid="valor" style={{ fontSize: 18, fontWeight: 800, color: custom ? COLORS.gold : COLORS.text }}>
+                        {valor}<span style={{ fontSize: 11, fontWeight: 500, color: COLORS.textDim }}> aula{valor !== 1 ? "s" : ""}</span>
+                      </span>
+                      <button onClick={() => mudar(Math.min(12, valor + 1))} disabled={valor >= 12}
+                        style={{ ...btnNav, width: 32, height: 32, opacity: valor >= 12 ? 0.3 : 1 }} aria-label={`Mais aulas em ${nome}`}>+</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* MODAL Plano de Aula */}
@@ -1949,7 +2019,12 @@ export default function App() {
           aluno={editAluno}
           onSave={salvarAluno}
           onClose={() => { setModalOpen(false); setEditAluno(null); }}
-          onToggleAtivo={(id) => { toggleAtivo(id); setModalOpen(false); setEditAluno(null); }}
+          onToggleAtivo={(form) => {
+            // Salva o que foi editado no formulário antes de inativar/reativar
+            if (form.nome.trim() && form.nivel !== "") salvarAluno({ ...form, nivel: String(form.nivel).trim() });
+            toggleAtivo(form.id);
+            setModalOpen(false); setEditAluno(null);
+          }}
         />
       )}
 
@@ -2096,6 +2171,9 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
         />
 
         <label style={lbl}>Meses pausados (não cobra e não conta na frequência)</label>
+        <div style={{ fontSize: 11, color: COLORS.textDim, marginBottom: 8 }}>
+          Para congelar só alguns meses, toque nos meses e depois em <strong>Salvar</strong>.
+        </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
           <button type="button" onClick={() => setAnoPausa(a => a - 1)} style={{ ...btnNav, width: 28, height: 28, fontSize: 16 }}>‹</button>
           <span style={{ fontSize: 13, fontWeight: 700, minWidth: 44, textAlign: "center" }}>{anoPausa}</span>
@@ -2126,18 +2204,26 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
         </div>
 
         {aluno && (
+          <div style={{ borderTop: `1px solid ${COLORS.border}`, paddingTop: 14, marginTop: 6, marginBottom: 10 }}>
+          <label style={lbl}>Situação geral do aluno</label>
+          <div style={{ fontSize: 11, color: COLORS.textDim, marginBottom: 8 }}>
+            {aluno.ativo === false
+              ? "Volta para a lista de ativos a partir deste mês. Os meses parados viram pausa."
+              : "Para por tempo indeterminado, a partir deste mês. O aluno vai para a aba Inativos. Acontece na hora (não precisa Salvar)."}
+          </div>
           <button
-            onClick={() => onToggleAtivo(aluno.id)}
+            onClick={() => onToggleAtivo(form)}
             style={{
-              width: "100%", marginBottom: 10, padding: "9px 0",
+              width: "100%", padding: "9px 0",
               borderRadius: 8, fontSize: 13, fontWeight: 600, cursor: "pointer",
               border: `1px solid ${aluno.ativo === false ? COLORS.green + "66" : COLORS.red + "66"}`,
               background: aluno.ativo === false ? COLORS.green + "11" : COLORS.red + "11",
               color: aluno.ativo === false ? COLORS.green : COLORS.red,
             }}
           >
-            {aluno.ativo === false ? "▶ Reativar aluno" : "⏸ Congelar / Inativar aluno"}
+            {aluno.ativo === false ? "▶ Reativar aluno" : "⏸ Inativar aluno (geral)"}
           </button>
+          </div>
         )}
 
         <div style={modalFooter}>

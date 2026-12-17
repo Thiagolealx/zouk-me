@@ -274,6 +274,7 @@ export default function App() {
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [busca, setBusca] = useState("");
   const [buscaFoco, setBuscaFoco] = useState(false);
+  const [buscaInativos, setBuscaInativos] = useState("");
   const [planoModalOpen, setPlanoModalOpen] = useState(false);
   const [editPlanoItem, setEditPlanoItem] = useState(null);
   const [planoSubTab, setPlanoSubTab] = useState("geral");
@@ -597,6 +598,10 @@ export default function App() {
 
   const alunosAtivos = data.alunos.filter(a => a.ativo !== false);
   const alunosInativos = data.alunos.filter(a => a.ativo === false);
+  const normalizar = (t) => String(t).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const alunosInativosFiltrados = buscaInativos.trim()
+    ? alunosInativos.filter(a => normalizar(a.nome).includes(normalizar(buscaInativos.trim())))
+    : alunosInativos;
 
   // Agrupar por nível (só ativos)
   const niveisList = [...new Set(alunosAtivos.map(a => a.nivel))].sort((a,b) => Number(a)-Number(b));
@@ -1851,6 +1856,26 @@ export default function App() {
             <div style={{ fontSize: 13, color: COLORS.textMuted, marginBottom: 16 }}>
               {alunosInativos.length} aluno(s) inativo(s) — mensalidade congelada
             </div>
+            {alunosInativos.length > 0 && (
+              <div style={{ position: "relative", marginBottom: 16 }}>
+                <span style={{
+                  position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)",
+                  fontSize: 14, color: COLORS.textDim, pointerEvents: "none",
+                }}>🔍</span>
+                <input
+                  style={{ ...inp, paddingLeft: 36, paddingRight: 36, marginBottom: 0 }}
+                  value={buscaInativos}
+                  onChange={e => setBuscaInativos(e.target.value)}
+                  placeholder="Buscar aluno inativo por nome..."
+                />
+                {buscaInativos && (
+                  <button onClick={() => setBuscaInativos("")} style={{
+                    position: "absolute", right: 10, top: "50%", transform: "translateY(-50%)",
+                    background: "none", border: "none", cursor: "pointer", color: COLORS.textDim, fontSize: 16,
+                  }}>×</button>
+                )}
+              </div>
+            )}
             {alunosInativos.length === 0 ? (
               <div style={{ textAlign: "center", padding: "60px 0", color: COLORS.textDim }}>
                 <div style={{ fontSize: 36, marginBottom: 12 }}>✅</div>
@@ -1858,7 +1883,12 @@ export default function App() {
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {alunosInativos.map(aluno => (
+                {alunosInativosFiltrados.length === 0 && (
+                  <div style={{ textAlign: "center", padding: "30px 0", color: COLORS.textDim, fontSize: 14 }}>
+                    Nenhum aluno inativo encontrado para "{buscaInativos}".
+                  </div>
+                )}
+                {alunosInativosFiltrados.map(aluno => (
                   <div key={aluno.id} style={{
                     background: COLORS.surface, border: `1px solid ${COLORS.border}`,
                     borderRadius: 10, padding: "12px 16px",
@@ -2059,7 +2089,7 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
 
         <label style={lbl}>Mês de entrada</label>
         <input
-          style={inp}
+          style={{ ...inp, WebkitAppearance: "none", appearance: "none", minWidth: 0, maxWidth: "100%", display: "block", textAlign: "left", minHeight: 42 }}
           type="month"
           value={form.entrada}
           onChange={e => e.target.value && set("entrada", e.target.value)}
@@ -2110,7 +2140,7 @@ function Modal({ aluno, onSave, onClose, onToggleAtivo }) {
           </button>
         )}
 
-        <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+        <div style={modalFooter}>
           <button onClick={onClose} style={{ ...btnSec, flex: 1 }}>Cancelar</button>
           <button onClick={submit} style={{ ...btnPrimary, flex: 1 }} disabled={!form.nome.trim() || form.nivel === ""}>
             Salvar
@@ -2174,7 +2204,7 @@ function PlanoModal({ item, onSave, onClose }) {
           placeholder="Ex: Movimentos Principais"
         />
 
-        <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+        <div style={modalFooter}>
           <button onClick={onClose} style={{ ...btnSec, flex: 1 }}>Cancelar</button>
           <button
             onClick={submit}
@@ -2201,11 +2231,20 @@ const btnIcon = {
 };
 const overlayStyle = {
   position: "fixed", inset: 0, background: "#000000BB",
-  display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100, padding: 16,
+  display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100,
+  padding: "max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom))",
+  overscrollBehavior: "contain",
 };
 const modalBox = {
   background: "#27272F", border: "1px solid #3A3A46", borderRadius: 14,
-  padding: 24, width: "100%", maxWidth: 440,
+  padding: 24, width: "100%", maxWidth: 440, boxSizing: "border-box",
+  maxHeight: "100%", overflowY: "auto", WebkitOverflowScrolling: "touch", overscrollBehavior: "contain",
+};
+// Rodapé fixo no fim do modal: Cancelar/Salvar sempre visíveis, mesmo rolando
+const modalFooter = {
+  display: "flex", gap: 10, position: "sticky", bottom: -24, zIndex: 1,
+  margin: "4px -24px -24px", padding: "12px 24px 24px",
+  background: "#27272F", borderTop: "1px solid #3A3A46",
 };
 const lbl = { display: "block", fontSize: 11, color: "#9A9AAA", textTransform: "uppercase", letterSpacing: 0.5, marginBottom: 6 };
 const inp = {
